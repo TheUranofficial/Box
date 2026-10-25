@@ -1,0 +1,89 @@
+plugins {
+    id 'java-library'
+}
+
+group = 'com.box'
+version = '1.0.0'
+description = 'An embeddable JavaScript engine for the JVM'
+
+def fullDebug = providers.gradleProperty('fullDebug').map { it.toBoolean() }.orElse(false)
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(providers.gradleProperty('javaVersion').getOrElse(JavaVersion.current().majorVersion))
+    }
+    withSourcesJar()
+    withJavadocJar()
+}
+
+dependencies {
+    implementation 'org.slf4j:slf4j-api:2.0.20'
+    implementation 'org.ow2.asm:asm:9.11.1'
+}
+
+sourceSets {
+    benchmark {
+        java.srcDir 'benchmarks/src'
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+
+configurations {
+    benchmarkImplementation.extendsFrom implementation
+}
+
+dependencies {
+    benchmarkImplementation 'org.mozilla:rhino:1.9.1'
+    benchmarkImplementation 'org.openjdk.jmh:jmh-core:1.37'
+    benchmarkAnnotationProcessor 'org.openjdk.jmh:jmh-generator-annprocess:1.37'
+    benchmarkRuntimeOnly 'org.slf4j:slf4j-nop:2.0.20'
+}
+
+def benchmarkOutput = layout.buildDirectory.dir('benchmarks')
+
+tasks.register('benchmark', JavaExec) {
+    group = 'verification'
+    description = 'Compare repeated trigger execution in box and Rhino using JMH.'
+    dependsOn benchmarkClasses
+    classpath = sourceSets.benchmark.runtimeClasspath
+    mainClass = 'org.openjdk.jmh.Main'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+    args 'com.box.bench.TriggerBenchmark', '-prof', 'gc', '-rf', 'json',
+            '-rff', benchmarkOutput.get().file('results.json').asFile.absolutePath
+    doFirst {
+        benchmarkOutput.get().asFile.mkdirs()
+    }
+}
+
+tasks.register('verifyBenchmarks', JavaExec) {
+    group = 'verification'
+    description = 'Verify equivalent trigger results and runtime correctness gates.'
+    dependsOn benchmarkClasses
+    classpath = sourceSets.benchmark.runtimeClasspath
+    mainClass = 'com.box.bench.TriggerBenchmark'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+    options.debugOptions.debugLevel = fullDebug.get() ? 'source,lines,vars' : 'source,lines'
+    options.compilerArgs += ['-Werror', '-Xlint:deprecation']
+}
+
+tasks.withType(Javadoc).configureEach {
+    options.encoding = 'UTF-8'
+    options.addStringOption('Xdoclint:none', '-quiet')
+}
+
+tasks.withType(Jar).configureEach {
+    from('LICENSE') {
+        into 'META-INF'
+    }
+}
+
