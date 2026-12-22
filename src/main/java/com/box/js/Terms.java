@@ -915,6 +915,20 @@ public class Terms {
         return (int) (long) (value % 4294967296.0);
     }
 
+    static Object toNumeric(Object o, CoreContext context) {
+        if (o instanceof Integer || o instanceof Long || o instanceof Double || o instanceof BigInteger) {
+            return o;
+        }
+        if (o instanceof ObjectLike) {
+            Object prim = toPrimitive(o, "number", context);
+            if (context != null && context.isError()) {
+                return UNDEFINED;
+            }
+            return prim instanceof BigInteger ? prim : narrow(objectToNumber(prim).doubleValue());
+        }
+        return narrow(objectToNumber(o).doubleValue());
+    }
+
     static Object incDec(Object operand, boolean increment, CoreContext context) {
         if (operand instanceof Integer integer && (context == null || !context.isError())) {
             return integerResult((long) integer + (increment ? 1 : -1));

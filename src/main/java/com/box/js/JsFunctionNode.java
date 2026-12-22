@@ -214,10 +214,26 @@ class JsFunctionNode extends JsFunction {
 
     @Override
     public Object call(Context callerContext, Object[] args) {
+        Engine declaringEngine = declaredContext == null ? null : declaredContext.getEngine();
         CompiledCode fast = compiledCode;
         if (!(callerContext instanceof CoreContext) && fast != null && fast.canExecuteFast(declaredContext, args)) {
             checkDeclaringEngine();
-            return fast.fast(args);
+            if (declaringEngine == null || !declaringEngine.hasExecutionTimeout()) {
+                return fast.fast(args);
+            }
+            declaringEngine.jsLock.lock();
+            Engine prevEngine = Engine.enter(declaringEngine);
+            boolean startedDeadline = declaringEngine.beginExecutionDeadline();
+            try {
+                declaringEngine.checkExecutionTimeout();
+                return fast.fast(args);
+            } finally {
+                declaringEngine.endExecutionDeadline(startedDeadline);
+                Engine.exit(prevEngine);
+                if (declaringEngine.jsLock.isHeldByCurrentThread()) {
+                    declaringEngine.jsLock.unlock();
+                }
+            }
         }
         final CoreContext parentContext;
         // A host (Java) caller invokes us directly with no JS caller context (null / a foreign,
@@ -246,17 +262,43 @@ class JsFunctionNode extends JsFunction {
         // declaring Engine's globals, so make that engine current for
         // singleton-overlay resolution. Common case (JS-to-JS call under the
         // same engine's eval) pays one ThreadLocal read and skips the switch.
-        Engine declaringEngine = declaredContext == null ? null : declaredContext.getEngine();
-        if (declaringEngine == null || declaringEngine == Engine.current()) {
+        if (declaringEngine == null) {
             Object result = bindArgsAndExecute(functionContext, parentContext, args);
             return hostCall ? hostResult(functionContext, parentContext, result) : result;
         }
+        if (declaringEngine == Engine.current() && declaringEngine.jsLock.isHeldByCurrentThread()) {
+            declaringEngine.checkExecutionTimeout();
+            Object result = bindArgsAndExecute(functionContext, parentContext, args);
+            return hostCall ? hostResult(functionContext, parentContext, result) : result;
+        }
+        checkDeclaringEngine();
+        // Top-level host call to an async function delegates lock ownership to
+        // AsyncSupport.hostAsyncCall so its drain loop can reacquire jsLock per job.
+        if (hostCall && async && declaringEngine.currentScope() == null) {
+            Engine prevEngine = Engine.enter(declaringEngine);
+            boolean startedDeadline = declaringEngine.beginExecutionDeadline();
+            try {
+                declaringEngine.checkExecutionTimeout();
+                Object result = bindArgsAndExecute(functionContext, parentContext, args);
+                return hostResult(functionContext, parentContext, result);
+            } finally {
+                declaringEngine.endExecutionDeadline(startedDeadline);
+                Engine.exit(prevEngine);
+            }
+        }
+        declaringEngine.jsLock.lock();
         Engine prevEngine = Engine.enter(declaringEngine);
+        boolean startedDeadline = declaringEngine.beginExecutionDeadline();
         try {
+            declaringEngine.checkExecutionTimeout();
             Object result = bindArgsAndExecute(functionContext, parentContext, args);
             return hostCall ? hostResult(functionContext, parentContext, result) : result;
         } finally {
+            declaringEngine.endExecutionDeadline(startedDeadline);
             Engine.exit(prevEngine);
+            if (declaringEngine.jsLock.isHeldByCurrentThread()) {
+                declaringEngine.jsLock.unlock();
+            }
         }
     }
 
@@ -307,6 +349,7 @@ class JsFunctionNode extends JsFunction {
      */
     Object bindArgsAndExecute(CoreContext functionContext, CoreContext parentContext, Object[] args) {
         checkDeclaringEngine();
+        Engine.checkCurrentTimeout();
         functionContext.privateEnv = privateEnv;
         if (generator) {
             // A generator call runs no body code — it returns the generator

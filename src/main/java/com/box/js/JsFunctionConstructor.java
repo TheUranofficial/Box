@@ -23,6 +23,13 @@
  */
 package com.box.js;
 
+import com.box.common.Resource;
+import com.box.parser.JsParser;
+import com.box.parser.Node;
+import com.box.parser.NodeType;
+import com.box.parser.ParserException;
+import com.box.parser.TokenType;
+
 /**
  * The global {@code Function} constructor.
  * <p>
@@ -48,34 +55,79 @@ class JsFunctionConstructor extends JsFunction {
 
     @Override
     public Object call(Context context, Object[] args) {
-        StringBuilder src = new StringBuilder("(function anonymous(");
-        if (args.length == 0) {
-            src.append(") {\n})");
-        } else {
+        CoreContext cc = context instanceof CoreContext c ? c : null;
+        StringBuilder paramsBuilder = new StringBuilder();
+        String body = "";
+        if (args.length > 0) {
             for (int i = 0; i < args.length - 1; i++) {
-                if (i > 0) src.append(',');
-                src.append(argToString(args[i]));
+                if (i > 0) paramsBuilder.append(',');
+                String param = Terms.toStringCoerce(args[i], cc);
+                if (cc != null && cc.isError()) return Terms.UNDEFINED;
+                paramsBuilder.append(param);
             }
-            src.append("\n) {\n");
-            src.append(argToString(args[args.length - 1]));
-            src.append("\n})");
+            body = Terms.toStringCoerce(args[args.length - 1], cc);
+            if (cc != null && cc.isError()) return Terms.UNDEFINED;
         }
+        String params = paramsBuilder.toString();
         Engine engine = context.getEngine();
         if (engine == null) {
             throw JsErrorException.typeError("Function constructor unavailable: no engine");
         }
         try {
-            return engine.evalRaw(src.toString());
-        } catch (com.box.parser.ParserException e) {
+            if (!params.isEmpty()) {
+                validateSingleFunction("(function(" + params + "\n) {})", "Invalid function parameter list");
+            }
+            if (!body.isEmpty()) {
+                validateSingleFunction("(function() {\n" + body + "\n})", "Invalid function body");
+            }
+            String src = "(function anonymous(" + params + "\n) {\n" + body + "\n})";
+            return engine.evalRaw(src);
+        } catch (ParserException e) {
             // CreateDynamicFunction (§20.2.1.1): an unparsable body is a JS
             // SyntaxError, not a host parse exception
             throw JsErrorException.syntaxError(e.getMessage());
         }
     }
 
-    private static String argToString(Object arg) {
-        if (arg == null || arg == Terms.UNDEFINED) return "";
-        return arg.toString();
+    private static Node unwrapSingle(Node node) {
+        Node current = node;
+        while ((current.type == NodeType.STATEMENT || current.type == NodeType.EXPR_LIST || current.type == NodeType.EXPR)
+                && current.size() >= 1) {
+            if (current.type == NodeType.EXPR_LIST && current.size() != 1) {
+                return null;
+            }
+            if (current.type == NodeType.EXPR && current.size() != 1) {
+                return null;
+            }
+            current = current.getFirst();
+        }
+        return current;
+    }
+
+    private static void validateSingleFunction(String source, String errorMessage) {
+        Node program = new JsParser(Resource.text(source)).parse();
+        Node single = null;
+        for (int i = 0; i < program.size(); i++) {
+            Node child = program.get(i);
+            if (child.type == NodeType.EOS || (child.isToken() && child.token.type == TokenType.EOF)) {
+                continue;
+            }
+            if (single != null) {
+                throw JsErrorException.syntaxError(errorMessage);
+            }
+            single = child;
+        }
+        if (single == null) {
+            throw JsErrorException.syntaxError(errorMessage);
+        }
+        Node current = unwrapSingle(single);
+        if (current == null || current.type != NodeType.PAREN_EXPR || current.size() != 3) {
+            throw JsErrorException.syntaxError(errorMessage);
+        }
+        Node inner = unwrapSingle(current.get(1));
+        if (inner == null || inner.type != NodeType.FN_EXPR) {
+            throw JsErrorException.syntaxError(errorMessage);
+        }
     }
 
 }

@@ -31,14 +31,17 @@ import com.box.parser.ParserException;
 
 import java.io.File;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
-public class Engine {
+public class Engine implements AutoCloseable {
 
     public static boolean DEBUG = false;
 
@@ -154,6 +157,17 @@ public class Engine {
      *  outer bound. */
     private Duration asyncDrainTimeout;
 
+    /** Monotonic fast-path flag: false until any Engine configures an execution timeout. */
+    static volatile boolean anyExecutionTimeout;
+
+    /** Cooperative synchronous + async execution timeout — null disables deadline checks. */
+    private volatile Duration executionTimeout;
+    private volatile boolean hasExecutionDeadline;
+    private volatile long executionDeadlineNanos;
+
+    private volatile boolean closed;
+    private final Set<GeneratorActivation> activeGenerators = ConcurrentHashMap.newKeySet();
+
     private boolean asyncRejectionWarnOnly;
 
     /** How long a scope teardown waits for each live activation to terminate
@@ -185,6 +199,116 @@ public class Engine {
      */
     public void setAsyncDrainTimeout(Duration timeout) {
         this.asyncDrainTimeout = timeout;
+    }
+
+    /**
+     * Set a monotonic wall-clock timeout applied to JS execution (loops, calls,
+     * regex matching, structured cloning, JSON parsing, and async drains) without
+     * interrupting the calling thread. Pass {@code null} to disable.
+     */
+    public void setExecutionTimeout(Duration timeout) {
+        if (timeout != null && (timeout.isZero() || timeout.isNegative())) {
+            throw new IllegalArgumentException("execution timeout must be positive");
+        }
+        this.executionTimeout = timeout;
+        if (timeout != null) {
+            anyExecutionTimeout = true;
+        }
+    }
+
+    /** Return the configured execution timeout, or {@code null} when disabled. */
+    public Duration getExecutionTimeout() {
+        return executionTimeout;
+    }
+
+    boolean hasExecutionTimeout() {
+        return executionTimeout != null;
+    }
+
+    boolean beginExecutionDeadline() {
+        Duration timeout = executionTimeout;
+        if (timeout == null || hasExecutionDeadline) {
+            return false;
+        }
+        executionDeadlineNanos = System.nanoTime() + safeNanos(timeout);
+        hasExecutionDeadline = true;
+        return true;
+    }
+
+    void endExecutionDeadline(boolean started) {
+        if (started) {
+            hasExecutionDeadline = false;
+        }
+    }
+
+    void checkExecutionTimeout() {
+        if (hasExecutionDeadline && System.nanoTime() - executionDeadlineNanos > 0L) {
+            throw new EngineTimeoutException("execution timed out");
+        }
+    }
+
+    static void checkCurrentTimeout() {
+        if (anyExecutionTimeout) {
+            Engine engine = CURRENT.get();
+            if (engine != null) {
+                engine.checkExecutionTimeout();
+            }
+        }
+    }
+
+    static long safeNanos(Duration duration) {
+        return duration.compareTo(Duration.ofNanos(Long.MAX_VALUE)) >= 0 ? Long.MAX_VALUE : duration.toNanos();
+    }
+
+    boolean isClosed() {
+        return closed;
+    }
+
+    void trackGenerator(GeneratorActivation generator) {
+        activeGenerators.add(generator);
+    }
+
+    void untrackGenerator(GeneratorActivation generator) {
+        activeGenerators.remove(generator);
+    }
+
+    List<GeneratorActivation> activeGeneratorsSnapshot() {
+        return activeGenerators.isEmpty() ? List.of() : new ArrayList<>(activeGenerators);
+    }
+
+    /**
+     * Cancel and await active generator activation threads owned by this engine,
+     * and mark any currently open async scope as cancelled.
+     */
+    @Override
+    public void close() {
+        closed = true;
+        AsyncScope scope = currentScope();
+        if (scope != null) {
+            scope.requestCancel("engine closed");
+        }
+        List<GeneratorActivation> gens = activeGeneratorsSnapshot();
+        if (gens.isEmpty()) {
+            return;
+        }
+        for (GeneratorActivation g : gens) {
+            g.abandon();
+        }
+        long deadline = System.nanoTime() + asyncTeardownMillis * 1_000_000L;
+        boolean wasInterrupted = Thread.interrupted();
+        try {
+            for (GeneratorActivation g : gens) {
+                long remaining = (deadline - System.nanoTime()) / 1_000_000L;
+                if (!g.awaitTermination(Math.max(remaining, 1))) {
+                    poison("generator did not terminate at close: " + g);
+                }
+                wasInterrupted |= Thread.interrupted();
+            }
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /**
@@ -224,6 +348,9 @@ public class Engine {
      *  poisoned engine fails fast rather than blocking on a lock its stuck
      *  activation may still hold. */
     void checkPoisoned() {
+        if (closed) {
+            throw new EngineException("engine is closed", null);
+        }
         String detail = poisoned;
         if (detail != null) {
             throw new EngineException("engine is poisoned: " + detail, null);
@@ -463,11 +590,18 @@ public class Engine {
         checkPoisoned();
         boolean outermost = enterEvalScope();
         AsyncScope scope = currentScope();
+        boolean startedDeadline = beginExecutionDeadline();
         try {
             CoreContext context = new CoreContext(root, null, 0, program, ContextScope.GLOBAL, bindings);
             Object result = runLocked(program, context);
             return outermost ? AsyncSupport.finishScope(this, scope, result) : result;
+        } catch (EngineInterruptedException eie) {
+            if (outermost) {
+                scope.requestCancel(eie.getMessage());
+            }
+            throw eie;
         } finally {
+            endExecutionDeadline(startedDeadline);
             if (outermost) {
                 closeScope(scope, "eval complete");
             }
@@ -505,9 +639,16 @@ public class Engine {
         checkPoisoned();
         boolean outermost = enterEvalScope();
         AsyncScope scope = currentScope();
+        boolean startedDeadline = beginExecutionDeadline();
         try {
             return evalScoped(program, localVars, scope, outermost);
+        } catch (EngineInterruptedException eie) {
+            if (outermost) {
+                scope.requestCancel(eie.getMessage());
+            }
+            throw eie;
         } finally {
+            endExecutionDeadline(startedDeadline);
             if (outermost) {
                 closeScope(scope, "eval complete");
             }

@@ -45,6 +45,7 @@ import java.util.Map;
  */
 final class JsStructuredClone {
 
+    static final int MAX_DEPTH = 256;
     private static final byte DATA_ATTRS = JsObject.WRITABLE | JsObject.CONFIGURABLE;
 
     private JsStructuredClone() {
@@ -56,10 +57,15 @@ final class JsStructuredClone {
         }
         // args[1] is the options bag carrying `transfer` — nothing in this
         // engine is transferable, so it is accepted and ignored
-        return clone(args[0], new IdentityHashMap<>(), context instanceof CoreContext cc ? cc : null);
+        return clone(args[0], new IdentityHashMap<>(), context instanceof CoreContext cc ? cc : null, 0);
     }
 
-    private static Object clone(Object value, IdentityHashMap<Object, Object> memo, CoreContext ctx) {
+    private static Object clone(Object value, IdentityHashMap<Object, Object> memo, CoreContext ctx, int depth) {
+        if (ctx != null && ctx.getEngine() != null) {
+            ctx.getEngine().checkExecutionTimeout();
+        } else {
+            Engine.checkCurrentTimeout();
+        }
         String type = Terms.typeOf(value);
         if ("function".equals(type) || "symbol".equals(type) || value instanceof JsWeakMap || value instanceof JsWeakSet) {
             throw dataCloneError(type);
@@ -68,6 +74,10 @@ final class JsStructuredClone {
         if (seen != null) {
             return seen;
         }
+        if (depth > MAX_DEPTH) {
+            throw JsErrorException.rangeError("Maximum structuredClone depth exceeded");
+        }
+        int nextDepth = depth + 1;
         if (value instanceof JsPrimitive jp) {
             return remember(memo, value, boxed(jp));
         }
@@ -89,7 +99,7 @@ final class JsStructuredClone {
             // jsEntries is the spec own-key walk: holes are skipped, index
             // accessors resolve through their getter, and named props follow —
             // reading a.list directly would miss all three
-            copyOwn(a.jsEntries(ctx), copy, memo, ctx);
+            copyOwn(a.jsEntries(ctx), copy, memo, ctx, nextDepth);
             // trailing holes carry no own key, so length has to be restored
             while (copy.list.size() < a.list.size()) {
                 copy.list.add(JsArray.HOLE);
@@ -100,18 +110,18 @@ final class JsStructuredClone {
             JsMap copy = new JsMap();
             memo.put(value, copy);
             for (Map.Entry<Object, Object> e : m.entries.entrySet()) {
-                copy.setValue(clone(e.getKey(), memo, ctx), clone(e.getValue(), memo, ctx));
+                copy.setValue(clone(e.getKey(), memo, ctx, nextDepth), clone(e.getValue(), memo, ctx, nextDepth));
             }
-            copyOwn(m.jsEntries(ctx), copy, memo, ctx);
+            copyOwn(m.jsEntries(ctx), copy, memo, ctx, nextDepth);
             return copy;
         }
         if (value instanceof JsSet s) {
             JsSet copy = new JsSet();
             memo.put(value, copy);
             for (Object e : s.elements.keySet()) {
-                copy.addValue(clone(e, memo, ctx));
+                copy.addValue(clone(e, memo, ctx, nextDepth));
             }
-            copyOwn(s.jsEntries(ctx), copy, memo, ctx);
+            copyOwn(s.jsEntries(ctx), copy, memo, ctx, nextDepth);
             return copy;
         }
         if (value instanceof JsObject o) {
@@ -142,20 +152,20 @@ final class JsStructuredClone {
                     if ("message".equals(key) || !o.isOwnProperty(key) || !o.isEnumerable(key)) {
                         continue;
                     }
-                    copy.putMember(key, clone(o.getMember(key, o, ctx), memo, ctx));
+                    copy.putMember(key, clone(o.getMember(key, o, ctx), memo, ctx, nextDepth));
                 }
                 return copy;
             }
             JsObject copy = new JsObject();
             memo.put(value, copy);
-            copyOwn(o.jsEntries(ctx), copy, memo, ctx);
+            copyOwn(o.jsEntries(ctx), copy, memo, ctx, nextDepth);
             return copy;
         }
         if (value instanceof Map<?, ?> m) {
             Map<Object, Object> copy = new LinkedHashMap<>();
             memo.put(value, copy);
             for (Map.Entry<?, ?> e : m.entrySet()) {
-                copy.put(e.getKey(), clone(e.getValue(), memo, ctx));
+                copy.put(e.getKey(), clone(e.getValue(), memo, ctx, nextDepth));
             }
             return copy;
         }
@@ -163,7 +173,7 @@ final class JsStructuredClone {
             List<Object> copy = new ArrayList<>(l.size());
             memo.put(value, copy);
             for (Object e : l) {
-                copy.add(clone(e, memo, ctx));
+                copy.add(clone(e, memo, ctx, nextDepth));
             }
             return copy;
         }
@@ -176,9 +186,9 @@ final class JsStructuredClone {
     }
 
     private static void copyOwn(Iterable<KeyValue> entries, ObjectLike target,
-                                IdentityHashMap<Object, Object> memo, CoreContext ctx) {
+                                IdentityHashMap<Object, Object> memo, CoreContext ctx, int depth) {
         for (KeyValue kv : entries) {
-            target.putMember(kv.key(), clone(kv.value(), memo, ctx));
+            target.putMember(kv.key(), clone(kv.value(), memo, ctx, depth));
         }
     }
 

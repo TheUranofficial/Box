@@ -204,6 +204,7 @@ final class AsyncSupport {
         engine.checkPoisoned();
         boolean outermost = engine.enterEvalScope();
         AsyncScope scope = engine.currentScope();
+        boolean startedDeadline = engine.beginExecutionDeadline();
         try {
             JsPromise promise;
             engine.jsLock.lock();
@@ -221,7 +222,13 @@ final class AsyncSupport {
             promise.markRejectionHandled();
             reportUnhandledRejections(engine, scope);
             return promise;
+        } catch (EngineInterruptedException eie) {
+            if (outermost) {
+                scope.requestCancel(eie.getMessage());
+            }
+            throw eie;
         } finally {
+            engine.endExecutionDeadline(startedDeadline);
             if (outermost) {
                 engine.closeScope(scope, "host async call complete");
             }
@@ -320,7 +327,9 @@ final class AsyncSupport {
     }
 
     static void drain(Engine engine, AsyncScope scope) {
-        long deadlineNanos = drainDeadline(engine);
+        Duration cap = engine.asyncDrainTimeout();
+        boolean hasDeadline = cap != null;
+        long deadlineNanos = hasDeadline ? System.nanoTime() + Engine.safeNanos(cap) : 0L;
         while (true) {
             if (Thread.currentThread().isInterrupted()) {
                 throw new EngineInterruptedException();
@@ -331,9 +340,10 @@ final class AsyncSupport {
             if (scope.isQuiescent()) {
                 return;
             }
-            if (deadlineNanos != 0 && System.nanoTime() > deadlineNanos) {
+            if (hasDeadline && System.nanoTime() - deadlineNanos > 0L) {
                 throw new EngineTimeoutException("async drain timed out");
             }
+            engine.checkExecutionTimeout();
             AsyncJob job = scope.takeJob(POLL_MILLIS);
             if (job instanceof AsyncJob.Control control) {
                 // teardown is the pump owner's job, never the requesting
@@ -347,14 +357,11 @@ final class AsyncSupport {
         }
     }
 
-    private static long drainDeadline(Engine engine) {
-        Duration cap = engine.asyncDrainTimeout();
-        return cap == null ? 0 : System.nanoTime() + cap.toNanos();
-    }
-
     /** Top-level await: release jsLock, pump, and re-check the target. */
     static Object pumpUntilSettled(Engine engine, AsyncScope scope, JsPromise promise) {
-        long deadlineNanos = drainDeadline(engine);
+        Duration cap = engine.asyncDrainTimeout();
+        boolean hasDeadline = cap != null;
+        long deadlineNanos = hasDeadline ? System.nanoTime() + Engine.safeNanos(cap) : 0L;
         int holds = engine.releaseJsLock();
         // On an abrupt exit the lock is deliberately NOT reacquired: a running
         // activation may hold it, and this thread is on its way to tearing the
@@ -363,9 +370,10 @@ final class AsyncSupport {
             if (Thread.currentThread().isInterrupted() || scope.isCancelRequested()) {
                 throw new EngineInterruptedException();
             }
-            if (deadlineNanos != 0 && System.nanoTime() > deadlineNanos) {
+            if (hasDeadline && System.nanoTime() - deadlineNanos > 0L) {
                 throw new EngineTimeoutException("async drain timed out");
             }
+            engine.checkExecutionTimeout();
             AsyncJob job = scope.takeJob(POLL_MILLIS);
             if (job instanceof AsyncJob.Control control) {
                 job.token.release();

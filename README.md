@@ -53,7 +53,7 @@ Object greeting = engine.eval("'Hello, ' + name");
 Object result = engine.eval("1 + 2");
 ```
 
-To use the built library in another Gradle project, copy `build/libs/box-1.0.0.jar` into that project's `libs/` directory:
+After version `1.0.0` is published to Maven Central, use it in another Gradle project:
 
 ```groovy
 repositories {
@@ -61,11 +61,16 @@ repositories {
 }
 
 dependencies {
-    implementation files('libs/box-1.0.0.jar')
-    implementation 'org.slf4j:slf4j-api:2.0.20'
-    implementation 'org.ow2.asm:asm:9.11.1'
+    implementation 'io.github.theuranofficial:box:1.0.0'
 }
 ```
+
+Gradle resolves SLF4J and ASM transitively. For local use before publication, copy
+`build/libs/box-1.0.0.jar` into the consuming project's `libs/` directory and use
+`implementation files('libs/box-1.0.0.jar')`, with SLF4J `2.0.20` and ASM `9.11.1`
+added separately.
+
+See [Publishing to Maven Central](PUBLISHING.md) for account setup, signing, and upload commands.
 
 ## Layout
 

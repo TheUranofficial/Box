@@ -47,6 +47,8 @@ import java.util.Map;
  */
 public final class JsonParser {
 
+    static final int MAX_DEPTH = 256;
+
     private JsonParser() {
         // static utility
     }
@@ -95,10 +97,22 @@ public final class JsonParser {
         final String s;
         final int len;
         int pos;
+        int depth;
 
         ParseState(String s) {
             this.s = s;
             this.len = s.length();
+        }
+
+        void enterContainer() {
+            Engine.checkCurrentTimeout();
+            if (++depth > MAX_DEPTH) {
+                throw syntaxError("Maximum JSON nesting depth exceeded");
+            }
+        }
+
+        void exitContainer() {
+            depth--;
         }
 
         Object parseValue() {
@@ -127,77 +141,87 @@ public final class JsonParser {
         }
 
         private Map<String, Object> parseObject() {
-            // we know s.charAt(pos) == '{'
-            pos++;
-            Map<String, Object> map = new LinkedHashMap<>();
-            skipWs();
-            if (pos < len && s.charAt(pos) == '}') {
+            enterContainer();
+            try {
+                // we know s.charAt(pos) == '{'
                 pos++;
-                return map;
-            }
-            while (true) {
+                Map<String, Object> map = new LinkedHashMap<>();
                 skipWs();
-                if (pos >= len || s.charAt(pos) != '"') {
-                    throw syntaxError("Expected string key in object");
-                }
-                String key = parseString();
-                skipWs();
-                if (pos >= len || s.charAt(pos) != ':') {
-                    throw syntaxError("Expected ':' after object key");
-                }
-                pos++;
-                skipWs();
-                Object value = parseValue();
-                // RFC 8259: behavior of duplicate keys is unspecified; we keep
-                // the last value (matches json-smart parseKeepingOrder).
-                map.put(key, value);
-                skipWs();
-                if (pos >= len) {
-                    throw syntaxError("Unexpected end of JSON input in object");
-                }
-                char c = s.charAt(pos);
-                if (c == ',') {
-                    pos++;
-                    // trailing-comma is invalid per spec: the next iteration
-                    // demands a string key, which rejects e.g. {"a":1,}.
-                    continue;
-                }
-                if (c == '}') {
+                if (pos < len && s.charAt(pos) == '}') {
                     pos++;
                     return map;
                 }
-                throw syntaxError("Expected ',' or '}' in object");
+                while (true) {
+                    skipWs();
+                    if (pos >= len || s.charAt(pos) != '"') {
+                        throw syntaxError("Expected string key in object");
+                    }
+                    String key = parseString();
+                    skipWs();
+                    if (pos >= len || s.charAt(pos) != ':') {
+                        throw syntaxError("Expected ':' after object key");
+                    }
+                    pos++;
+                    skipWs();
+                    Object value = parseValue();
+                    // RFC 8259: behavior of duplicate keys is unspecified; we keep
+                    // the last value (matches json-smart parseKeepingOrder).
+                    map.put(key, value);
+                    skipWs();
+                    if (pos >= len) {
+                        throw syntaxError("Unexpected end of JSON input in object");
+                    }
+                    char c = s.charAt(pos);
+                    if (c == ',') {
+                        pos++;
+                        // trailing-comma is invalid per spec: the next iteration
+                        // demands a string key, which rejects e.g. {"a":1,}.
+                        continue;
+                    }
+                    if (c == '}') {
+                        pos++;
+                        return map;
+                    }
+                    throw syntaxError("Expected ',' or '}' in object");
+                }
+            } finally {
+                exitContainer();
             }
         }
 
         private List<Object> parseArray() {
-            // we know s.charAt(pos) == '['
-            pos++;
-            List<Object> list = new ArrayList<>();
-            skipWs();
-            if (pos < len && s.charAt(pos) == ']') {
+            enterContainer();
+            try {
+                // we know s.charAt(pos) == '['
                 pos++;
-                return list;
-            }
-            while (true) {
+                List<Object> list = new ArrayList<>();
                 skipWs();
-                list.add(parseValue());
-                skipWs();
-                if (pos >= len) {
-                    throw syntaxError("Unexpected end of JSON input in array");
-                }
-                char c = s.charAt(pos);
-                if (c == ',') {
-                    pos++;
-                    // trailing-comma rejected: the next parseValue() lands on
-                    // ']' and parseValue's default branch throws.
-                    continue;
-                }
-                if (c == ']') {
+                if (pos < len && s.charAt(pos) == ']') {
                     pos++;
                     return list;
                 }
-                throw syntaxError("Expected ',' or ']' in array");
+                while (true) {
+                    skipWs();
+                    list.add(parseValue());
+                    skipWs();
+                    if (pos >= len) {
+                        throw syntaxError("Unexpected end of JSON input in array");
+                    }
+                    char c = s.charAt(pos);
+                    if (c == ',') {
+                        pos++;
+                        // trailing-comma rejected: the next parseValue() lands on
+                        // ']' and parseValue's default branch throws.
+                        continue;
+                    }
+                    if (c == ']') {
+                        pos++;
+                        return list;
+                    }
+                    throw syntaxError("Expected ',' or ']' in array");
+                }
+            } finally {
+                exitContainer();
             }
         }
 
@@ -424,72 +448,82 @@ public final class JsonParser {
         }
 
         private JsonSpan parseObjectSpan() {
-            int start = pos;
-            pos++;
-            List<JsonSpan.Member> members = new ArrayList<>();
-            skipWs();
-            if (pos < len && s.charAt(pos) == '}') {
+            enterContainer();
+            try {
+                int start = pos;
                 pos++;
-                return new JsonSpan(JsonSpan.Kind.OBJECT, start, pos, List.of(), List.of(), null);
-            }
-            while (true) {
+                List<JsonSpan.Member> members = new ArrayList<>();
                 skipWs();
-                if (pos >= len || s.charAt(pos) != '"') {
-                    throw syntaxError("Expected string key in object");
-                }
-                int keyStart = pos;
-                String key = parseString();
-                int keyEnd = pos;
-                skipWs();
-                if (pos >= len || s.charAt(pos) != ':') {
-                    throw syntaxError("Expected ':' after object key");
-                }
-                pos++;
-                skipWs();
-                members.add(new JsonSpan.Member(key, keyStart, keyEnd, parseSpan()));
-                skipWs();
-                if (pos >= len) {
-                    throw syntaxError("Unexpected end of JSON input in object");
-                }
-                char c = s.charAt(pos);
-                if (c == ',') {
+                if (pos < len && s.charAt(pos) == '}') {
                     pos++;
-                    continue;
+                    return new JsonSpan(JsonSpan.Kind.OBJECT, start, pos, List.of(), List.of(), null);
                 }
-                if (c == '}') {
+                while (true) {
+                    skipWs();
+                    if (pos >= len || s.charAt(pos) != '"') {
+                        throw syntaxError("Expected string key in object");
+                    }
+                    int keyStart = pos;
+                    String key = parseString();
+                    int keyEnd = pos;
+                    skipWs();
+                    if (pos >= len || s.charAt(pos) != ':') {
+                        throw syntaxError("Expected ':' after object key");
+                    }
                     pos++;
-                    return new JsonSpan(JsonSpan.Kind.OBJECT, start, pos, List.copyOf(members), List.of(), null);
+                    skipWs();
+                    members.add(new JsonSpan.Member(key, keyStart, keyEnd, parseSpan()));
+                    skipWs();
+                    if (pos >= len) {
+                        throw syntaxError("Unexpected end of JSON input in object");
+                    }
+                    char c = s.charAt(pos);
+                    if (c == ',') {
+                        pos++;
+                        continue;
+                    }
+                    if (c == '}') {
+                        pos++;
+                        return new JsonSpan(JsonSpan.Kind.OBJECT, start, pos, List.copyOf(members), List.of(), null);
+                    }
+                    throw syntaxError("Expected ',' or '}' in object");
                 }
-                throw syntaxError("Expected ',' or '}' in object");
+            } finally {
+                exitContainer();
             }
         }
 
         private JsonSpan parseArraySpan() {
-            int start = pos;
-            pos++;
-            List<JsonSpan> elements = new ArrayList<>();
-            skipWs();
-            if (pos < len && s.charAt(pos) == ']') {
+            enterContainer();
+            try {
+                int start = pos;
                 pos++;
-                return new JsonSpan(JsonSpan.Kind.ARRAY, start, pos, List.of(), List.of(), null);
-            }
-            while (true) {
+                List<JsonSpan> elements = new ArrayList<>();
                 skipWs();
-                elements.add(parseSpan());
-                skipWs();
-                if (pos >= len) {
-                    throw syntaxError("Unexpected end of JSON input in array");
-                }
-                char c = s.charAt(pos);
-                if (c == ',') {
+                if (pos < len && s.charAt(pos) == ']') {
                     pos++;
-                    continue;
+                    return new JsonSpan(JsonSpan.Kind.ARRAY, start, pos, List.of(), List.of(), null);
                 }
-                if (c == ']') {
-                    pos++;
-                    return new JsonSpan(JsonSpan.Kind.ARRAY, start, pos, List.of(), List.copyOf(elements), null);
+                while (true) {
+                    skipWs();
+                    elements.add(parseSpan());
+                    skipWs();
+                    if (pos >= len) {
+                        throw syntaxError("Unexpected end of JSON input in array");
+                    }
+                    char c = s.charAt(pos);
+                    if (c == ',') {
+                        pos++;
+                        continue;
+                    }
+                    if (c == ']') {
+                        pos++;
+                        return new JsonSpan(JsonSpan.Kind.ARRAY, start, pos, List.of(), List.copyOf(elements), null);
+                    }
+                    throw syntaxError("Expected ',' or ']' in array");
                 }
-                throw syntaxError("Expected ',' or ']' in array");
+            } finally {
+                exitContainer();
             }
         }
 

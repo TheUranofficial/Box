@@ -434,7 +434,14 @@ final class AsyncScope {
                 cancelReason = reason;
             }
             live = activations == null ? List.of() : new ArrayList<>(activations);
-            liveGenerators = generators == null ? List.of() : new ArrayList<>(generators);
+            liveGenerators = new ArrayList<>(generators == null ? List.of() : generators);
+            if (cancelRequested) {
+                for (GeneratorActivation g : engine.activeGeneratorsSnapshot()) {
+                    if (!liveGenerators.contains(g)) {
+                        liveGenerators.add(g);
+                    }
+                }
+            }
             if (!queuesEmpty()) {
                 pending = new ArrayList<>();
                 if (microtasks != null) {
@@ -473,7 +480,7 @@ final class AsyncScope {
             activation.cancel();
         }
         for (GeneratorActivation g : liveGenerators) {
-            g.cancel();
+            g.abandon();
         }
         List<Object> stuck = new ArrayList<>(0);
         // Teardown is usually driven by the very interrupt it is responding to,

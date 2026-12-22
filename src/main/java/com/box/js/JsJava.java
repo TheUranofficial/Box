@@ -38,7 +38,12 @@ public class JsJava implements SimpleObject {
     public Object jsGet(String name) {
         return switch (name) {
             case "type" -> (JsInvokable) args -> {
-                String className = (String) args[0];
+                if (args.length < 1 || args[0] == null || args[0] == Terms.UNDEFINED) {
+                    throw JsErrorException.typeError("Java.type requires a class name string");
+                }
+                if (!(args[0] instanceof String className)) {
+                    throw JsErrorException.typeError("Java.type expects a string class name");
+                }
                 // forType() returns null on ClassNotFoundException — that
                 // null-as-sentinel contract is needed by PropertyAccess for
                 // the dotted-FQN probe, so we keep it. But here the script
@@ -52,6 +57,9 @@ public class JsJava implements SimpleObject {
                 return type;
             };
             case "to" -> (JsInvokable) args -> {
+                if (args.length < 1) {
+                    throw JsErrorException.typeError("Java.to requires at least 1 argument");
+                }
                 if (args[0] instanceof ExternalAccess ja) {
                     return ja.getJavaValue();
                 }

@@ -36,6 +36,56 @@ import java.util.regex.PatternSyntaxException;
  */
 public class JsRegex extends JsObject {
 
+    static final int MAX_REGEX_STEPS = 1_000_000;
+
+    static CharSequence guarded(CharSequence input) {
+        return new BoundedCharSequence(input, Engine.current(), new int[1]);
+    }
+
+    private static final class BoundedCharSequence implements CharSequence {
+        private final CharSequence delegate;
+        private final Engine engine;
+        private final int[] steps;
+
+        private BoundedCharSequence(CharSequence delegate, Engine engine, int[] steps) {
+            this.delegate = delegate;
+            this.engine = engine;
+            this.steps = steps;
+        }
+
+        @Override
+        public int length() {
+            return delegate.length();
+        }
+
+        @Override
+        public char charAt(int index) {
+            int count = ++steps[0];
+            if (count > MAX_REGEX_STEPS) {
+                throw new EngineTimeoutException("regex step limit exceeded");
+            }
+            if ((count & 1023) == 1) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new EngineInterruptedException();
+                }
+                if (engine != null) {
+                    engine.checkExecutionTimeout();
+                }
+            }
+            return delegate.charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return new BoundedCharSequence(delegate.subSequence(start, end), engine, steps);
+        }
+
+        @Override
+        public String toString() {
+            return delegate.toString();
+        }
+    }
+
     public final String pattern;
     public final String flags;
     public final Pattern javaPattern;
@@ -198,7 +248,7 @@ public class JsRegex extends JsObject {
      * null. Without either flag {@code lastIndex} is neither read nor written.
      */
     private Matcher matchFrom(String str) {
-        Matcher matcher = javaPattern.matcher(str);
+        Matcher matcher = javaPattern.matcher(guarded(str));
         if (!global && !sticky) {
             return matcher.find() ? matcher : null;
         }
@@ -217,7 +267,7 @@ public class JsRegex extends JsObject {
     }
 
     public String replace(String str, String replacement) {
-        Matcher matcher = javaPattern.matcher(str);
+        Matcher matcher = javaPattern.matcher(guarded(str));
         StringBuilder result = new StringBuilder();
         int last = 0;
         while (matcher.find()) {
@@ -338,7 +388,7 @@ public class JsRegex extends JsObject {
     }
 
     public int search(String str) {
-        Matcher matcher = javaPattern.matcher(str);
+        Matcher matcher = javaPattern.matcher(guarded(str));
         if (matcher.find()) {
             return matcher.start();
         }

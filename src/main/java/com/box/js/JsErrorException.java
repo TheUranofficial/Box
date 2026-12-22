@@ -96,6 +96,10 @@ class JsErrorException extends RuntimeException {
         return new JsErrorException(build(JsErrorPrototype.REFERENCE_ERROR, message, null));
     }
 
+    static JsErrorException uriError(String message) {
+        return new JsErrorException(build(JsErrorPrototype.URI_ERROR, message, null));
+    }
+
     /**
      * The ReferenceError for reading or writing a {@code let} / {@code const} / {@code class}
      * binding in its temporal dead zone — the one factory for it, so every storage path

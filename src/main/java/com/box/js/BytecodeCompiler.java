@@ -526,6 +526,10 @@ final class BytecodeCompiler {
                     TokenType op = node.get(post ? 1 : 0).token.type; Node ref = unwrap(node.get(post ? 0 : 1));
                     if ((op != TokenType.PLUS_PLUS && op != TokenType.MINUS_MINUS) || ref.type != NodeType.REF_EXPR || ref.slot < 0) { interpreted(node); break; }
                     read(ref); int old = temp(); mv.visitVarInsn(ASTORE, old); mv.visitVarInsn(ALOAD, old);
+                    if (post) {
+                        context(); invoke(T, "toNumeric", "(" + O + OC + ")" + O); check();
+                        mv.visitVarInsn(ASTORE, old); mv.visitVarInsn(ALOAD, old);
+                    }
                     integer(op == TokenType.PLUS_PLUS ? 1 : 0); context(); invoke(T, "incDec", "(" + O + "Z" + OC + ")" + O); check();
                     int value = temp(); mv.visitVarInsn(ASTORE, value); write(ref, value);
                     if (post) { mv.visitInsn(POP); mv.visitVarInsn(ALOAD, old); }

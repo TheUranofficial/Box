@@ -148,6 +148,9 @@ class Interpreter {
         if (Thread.currentThread().isInterrupted()) {
             throw new EngineInterruptedException();
         }
+        if (Engine.anyExecutionTimeout) {
+            Engine.checkCurrentTimeout();
+        }
         // An async activation must also stop when its eval scope has closed:
         // host code can swallow or clear the interrupt, so thread state alone is
         // not enough to fence a stale activation out of a later eval. Gated on
@@ -624,6 +627,7 @@ class Interpreter {
         }
         Object o = PropertyAccess.getCallable(node, context);
         Object receiver = context.callReceiver; // consume immediately (see field contract)
+        context.callReceiver = null;
         if (o == PropertyAccess.SHORT_CIRCUITED) return PropertyAccess.SHORT_CIRCUITED;
         // A Java type reached by value rather than by name (`new (Java.type('x'))()`,
         // `new (cond ? A : B)()`) arrives as the raw ExternalAccess; the named paths
@@ -642,6 +646,7 @@ class Interpreter {
     private static Object evalOptionalCall(Node node, CoreContext context) {
         Object o = PropertyAccess.getCallable(node.getFirst(), context);
         Object receiver = context.callReceiver; // consume immediately (see field contract)
+        context.callReceiver = null;
         if (o == PropertyAccess.SHORT_CIRCUITED) return PropertyAccess.SHORT_CIRCUITED;
         if (o == null || o == Terms.UNDEFINED) return PropertyAccess.SHORT_CIRCUITED;
         Node callExpr = node.get(1); // FN_CALL_EXPR -> [?., (, FN_CALL_ARGS, )]

@@ -26,9 +26,6 @@ package com.box.js;
 import com.box.parser.Node;
 import com.box.parser.ParserException;
 
-import java.net.URLDecoder;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -308,26 +305,14 @@ class ContextRoot implements Context {
                 double d = n.doubleValue();
                 return !Double.isNaN(d) && !Double.isInfinite(d);
             };
-            case "encodeURIComponent" -> (JsInvokable) args -> {
-                String encoded = URLEncoder.encode(Terms.toStringCoerce(args[0], null), StandardCharsets.UTF_8);
-                return encoded.replace("+", "%20")
-                        .replace("%21", "!").replace("%27", "'").replace("%28", "(")
-                        .replace("%29", ")").replace("%7E", "~").replace("%2A", "*");
-            };
-            case "decodeURIComponent" -> (JsInvokable) args ->
-                    URLDecoder.decode(Terms.toStringCoerce(args[0], null), StandardCharsets.UTF_8);
-            case "encodeURI" -> (JsInvokable) args -> {
-                String encoded = URLEncoder.encode(Terms.toStringCoerce(args[0], null), StandardCharsets.UTF_8);
-                return encoded.replace("+", "%20")
-                        .replace("%21", "!").replace("%23", "#").replace("%24", "$")
-                        .replace("%26", "&").replace("%27", "'").replace("%28", "(")
-                        .replace("%29", ")").replace("%2A", "*").replace("%2B", "+")
-                        .replace("%2C", ",").replace("%2F", "/").replace("%3A", ":")
-                        .replace("%3B", ";").replace("%3D", "=").replace("%3F", "?")
-                        .replace("%40", "@").replace("%7E", "~");
-            };
-            case "decodeURI" -> (JsInvokable) args ->
-                    URLDecoder.decode(Terms.toStringCoerce(args[0], null), StandardCharsets.UTF_8);
+            case "encodeURIComponent" -> (JsCallable) (context, args) ->
+                    encodeUri(args.length == 0 ? "undefined" : Terms.toStringCoerce(args[0], context instanceof CoreContext cc ? cc : null), true);
+            case "decodeURIComponent" -> (JsCallable) (context, args) ->
+                    decodeUri(args.length == 0 ? "undefined" : Terms.toStringCoerce(args[0], context instanceof CoreContext cc ? cc : null), true);
+            case "encodeURI" -> (JsCallable) (context, args) ->
+                    encodeUri(args.length == 0 ? "undefined" : Terms.toStringCoerce(args[0], context instanceof CoreContext cc ? cc : null), false);
+            case "decodeURI" -> (JsCallable) (context, args) ->
+                    decodeUri(args.length == 0 ? "undefined" : Terms.toStringCoerce(args[0], context instanceof CoreContext cc ? cc : null), false);
             case "undefined" -> Terms.UNDEFINED;
             case "eval" -> (JsInvokable) args -> {
                 if (args.length == 0) return Terms.UNDEFINED;
@@ -396,6 +381,151 @@ class ContextRoot implements Context {
             return JsSymbol.mint(description == Terms.UNDEFINED ? ""
                     : Terms.toStringCoerce(description, context instanceof CoreContext cc ? cc : null));
         }
+    }
+
+    private static final char[] HEX = "0123456789ABCDEF".toCharArray();
+
+    private static boolean isUriUnescaped(char c, boolean component) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            return true;
+        }
+        return switch (c) {
+            case '-', '_', '.', '!', '~', '*', '\'', '(', ')' -> true;
+            case ';', ',', '/', '?', ':', '@', '&', '=', '+', '$', '#' -> !component;
+            default -> false;
+        };
+    }
+
+    private static boolean isUriReservedOrHash(char c) {
+        return switch (c) {
+            case ';', ',', '/', '?', ':', '@', '&', '=', '+', '$', '#' -> true;
+            default -> false;
+        };
+    }
+
+    private static void appendPercentEncodedByte(StringBuilder out, int b) {
+        out.append('%');
+        out.append(HEX[(b >>> 4) & 0x0F]);
+        out.append(HEX[b & 0x0F]);
+    }
+
+    private static String encodeUri(String input, boolean component) {
+        StringBuilder out = new StringBuilder(input.length());
+        int len = input.length();
+        for (int i = 0; i < len; i++) {
+            char c = input.charAt(i);
+            if (isUriUnescaped(c, component)) {
+                out.append(c);
+                continue;
+            }
+            if (c >= 0xDC00 && c <= 0xDFFF) {
+                throw JsErrorException.uriError("URI malformed");
+            }
+            int codePoint;
+            if (c >= 0xD800 && c <= 0xDBFF) {
+                if (i + 1 >= len) {
+                    throw JsErrorException.uriError("URI malformed");
+                }
+                char low = input.charAt(++i);
+                if (low < 0xDC00 || low > 0xDFFF) {
+                    throw JsErrorException.uriError("URI malformed");
+                }
+                codePoint = Character.toCodePoint(c, low);
+            } else {
+                codePoint = c;
+            }
+            if (codePoint <= 0x7F) {
+                appendPercentEncodedByte(out, codePoint);
+            } else if (codePoint <= 0x7FF) {
+                appendPercentEncodedByte(out, 0xC0 | (codePoint >>> 6));
+                appendPercentEncodedByte(out, 0x80 | (codePoint & 0x3F));
+            } else if (codePoint <= 0xFFFF) {
+                appendPercentEncodedByte(out, 0xE0 | (codePoint >>> 12));
+                appendPercentEncodedByte(out, 0x80 | ((codePoint >>> 6) & 0x3F));
+                appendPercentEncodedByte(out, 0x80 | (codePoint & 0x3F));
+            } else {
+                appendPercentEncodedByte(out, 0xF0 | (codePoint >>> 18));
+                appendPercentEncodedByte(out, 0x80 | ((codePoint >>> 12) & 0x3F));
+                appendPercentEncodedByte(out, 0x80 | ((codePoint >>> 6) & 0x3F));
+                appendPercentEncodedByte(out, 0x80 | (codePoint & 0x3F));
+            }
+        }
+        return out.toString();
+    }
+
+    private static int hexDigit(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
+    private static int decodePercentByte(String input, int index) {
+        if (index + 2 >= input.length() || input.charAt(index) != '%') {
+            throw JsErrorException.uriError("URI malformed");
+        }
+        int hi = hexDigit(input.charAt(index + 1));
+        int lo = hexDigit(input.charAt(index + 2));
+        if (hi < 0 || lo < 0) {
+            throw JsErrorException.uriError("URI malformed");
+        }
+        return (hi << 4) | lo;
+    }
+
+    private static String decodeUri(String input, boolean component) {
+        StringBuilder out = new StringBuilder(input.length());
+        int len = input.length();
+        for (int i = 0; i < len; ) {
+            char c = input.charAt(i);
+            if (c != '%') {
+                out.append(c);
+                i++;
+                continue;
+            }
+            int start = i;
+            int b = decodePercentByte(input, i);
+            i += 3;
+            if ((b & 0x80) == 0) {
+                char decoded = (char) b;
+                if (!component && isUriReservedOrHash(decoded)) {
+                    out.append(input, start, i);
+                } else {
+                    out.append(decoded);
+                }
+                continue;
+            }
+            int n;
+            int codePoint;
+            int min;
+            if ((b & 0xE0) == 0xC0) {
+                n = 2;
+                codePoint = b & 0x1F;
+                min = 0x80;
+            } else if ((b & 0xF0) == 0xE0) {
+                n = 3;
+                codePoint = b & 0x0F;
+                min = 0x800;
+            } else if ((b & 0xF8) == 0xF0) {
+                n = 4;
+                codePoint = b & 0x07;
+                min = 0x10000;
+            } else {
+                throw JsErrorException.uriError("URI malformed");
+            }
+            for (int j = 1; j < n; j++) {
+                int cont = decodePercentByte(input, i);
+                i += 3;
+                if ((cont & 0xC0) != 0x80) {
+                    throw JsErrorException.uriError("URI malformed");
+                }
+                codePoint = (codePoint << 6) | (cont & 0x3F);
+            }
+            if (codePoint < min || codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF)) {
+                throw JsErrorException.uriError("URI malformed");
+            }
+            out.appendCodePoint(codePoint);
+        }
+        return out.toString();
     }
 
 }

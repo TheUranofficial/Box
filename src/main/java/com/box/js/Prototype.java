@@ -26,6 +26,7 @@ package com.box.js;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /**
@@ -68,7 +69,7 @@ abstract class Prototype implements ObjectLike {
      * execution (no {@link Engine#current()}); hosts virtually never do
      * this. Shared JVM-wide like the pre-overlay storage was.
      */
-    private Map<String, PropertySlot> orphanUserProps;
+    private volatile Map<String, PropertySlot> orphanUserProps;
 
     /** Engineless counterpart of {@link Engine#numericPropPolluted}. */
     private static volatile boolean orphanNumericPropPolluted = false;
@@ -125,10 +126,17 @@ abstract class Prototype implements ObjectLike {
         if (engine != null) {
             return engine.protoUserProps(this, true);
         }
-        if (orphanUserProps == null) {
-            orphanUserProps = new LinkedHashMap<>();
+        Map<String, PropertySlot> map = orphanUserProps;
+        if (map == null) {
+            synchronized (this) {
+                map = orphanUserProps;
+                if (map == null) {
+                    map = new ConcurrentHashMap<>();
+                    orphanUserProps = map;
+                }
+            }
         }
-        return orphanUserProps;
+        return map;
     }
 
     /** Canonical-integer key check for the {@link #numericPropPolluted}
@@ -166,6 +174,16 @@ abstract class Prototype implements ObjectLike {
 
     @Override
     public void putMember(String name, Object value) {
+        if (Engine.current() == null) {
+            synchronized (this) {
+                putMemberInternal(name, value);
+            }
+            return;
+        }
+        putMemberInternal(name, value);
+    }
+
+    private void putMemberInternal(String name, Object value) {
         Map<String, PropertySlot> userProps = userPropsForWrite();
         if (isCanonicalNumericKey(name)) markNumericPolluted();
         PropertySlot existing = userProps.get(name);
@@ -180,6 +198,16 @@ abstract class Prototype implements ObjectLike {
 
     @Override
     public void removeMember(String name) {
+        if (Engine.current() == null) {
+            synchronized (this) {
+                removeMemberInternal(name);
+            }
+            return;
+        }
+        removeMemberInternal(name);
+    }
+
+    private void removeMemberInternal(String name) {
         Map<String, PropertySlot> userProps = userProps();
         PropertySlot existing = userProps == null ? null : userProps.get(name);
         if (existing != null && existing.tombstoned) {
@@ -298,6 +326,16 @@ abstract class Prototype implements ObjectLike {
      *  through to {@link #putMember} which carries no attrs and leaves the
      *  slot at {@link PropertySlot#ATTRS_DEFAULT} (W|E|C). */
     final void defineOwn(String name, Object value, byte attrs) {
+        if (Engine.current() == null) {
+            synchronized (this) {
+                defineOwnInternal(name, value, attrs);
+            }
+            return;
+        }
+        defineOwnInternal(name, value, attrs);
+    }
+
+    private void defineOwnInternal(String name, Object value, byte attrs) {
         Map<String, PropertySlot> userProps = userPropsForWrite();
         if (isCanonicalNumericKey(name)) markNumericPolluted();
         PropertySlot existing = userProps.get(name);
@@ -319,6 +357,16 @@ abstract class Prototype implements ObjectLike {
      *  target is a prototype (e.g.
      *  {@code Object.defineProperty(String.prototype, "x", {get: …})}). */
     final void defineOwnAccessor(String name, JsCallable getter, JsCallable setter, byte attrs) {
+        if (Engine.current() == null) {
+            synchronized (this) {
+                defineOwnAccessorInternal(name, getter, setter, attrs);
+            }
+            return;
+        }
+        defineOwnAccessorInternal(name, getter, setter, attrs);
+    }
+
+    private void defineOwnAccessorInternal(String name, JsCallable getter, JsCallable setter, byte attrs) {
         Map<String, PropertySlot> userProps = userPropsForWrite();
         if (isCanonicalNumericKey(name)) markNumericPolluted();
         PropertySlot existing = userProps.get(name);

@@ -42,6 +42,7 @@ class JsGenerator extends JsObject {
     JsGenerator(Engine engine, JsFunctionNode function, CoreContext functionContext, Object[] args) {
         super(null, JsGeneratorPrototype.INSTANCE);
         this.activation = new GeneratorActivation(engine, function, functionContext, args);
+        GeneratorActivation.registerCleaner(this, this.activation);
     }
 
     static JsObject result(Object value, boolean done) {

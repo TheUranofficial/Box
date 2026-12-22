@@ -31,10 +31,22 @@ import java.util.*;
  */
 non-sealed class JsUint8Array extends JsArray implements JsBinaryValue {
 
+    static final int MAX_LENGTH = 16 * 1024 * 1024;
+
     private final byte[] buffer;
 
     JsUint8Array(int length) {
+        if (length < 0 || length > MAX_LENGTH) {
+            throw JsErrorException.rangeError("Invalid typed array length: " + length);
+        }
         this.buffer = new byte[length];
+    }
+
+    private static int validateLength(double d) {
+        if (Double.isNaN(d) || Double.isInfinite(d) || d < 0 || d > MAX_LENGTH) {
+            throw JsErrorException.rangeError("Invalid typed array length: " + d);
+        }
+        return (int) d;
     }
 
     JsUint8Array(byte[] bytes) {
@@ -334,10 +346,13 @@ non-sealed class JsUint8Array extends JsArray implements JsBinaryValue {
         }
         Object arg = args[0];
         if (arg instanceof Number n) {
-            return new byte[n.intValue()];
+            return new byte[validateLength(n.doubleValue())];
         }
         if (arg instanceof List) {
             List<Object> items = (List<Object>) arg;
+            if (items.size() > MAX_LENGTH) {
+                throw JsErrorException.rangeError("Invalid typed array length: " + items.size());
+            }
             byte[] bytes = new byte[items.size()];
             for (int i = 0; i < items.size(); i++) {
                 Object val = items.get(i);

@@ -48,10 +48,30 @@ public class JavaUtils {
         return clazz.getSimpleName();
     }
 
+    private static final class MatchedConstructor {
+        final Constructor<?> constructor;
+        final Object[] args;
+
+        MatchedConstructor(Constructor<?> constructor, Object[] args) {
+            this.constructor = constructor;
+            this.args = args;
+        }
+    }
+
+    private static final class MatchedMethod {
+        final MethodPlan plan;
+        final Object[] args;
+
+        MatchedMethod(MethodPlan plan, Object[] args) {
+            this.plan = plan;
+            this.args = args;
+        }
+    }
+
     static Object construct(Class<?> clazz, Object[] args) {
-        Constructor<?> constructor = findConstructor(clazz, args);
+        MatchedConstructor matched = findConstructor(clazz, args);
         try {
-            return constructor.newInstance(args);
+            return matched.constructor.newInstance(matched.args);
         } catch (InvocationTargetException e) {
             // a throwing constructor body is the Java code's own error, not a
             // construction failure — surface it exactly as invokeStatic does
@@ -80,12 +100,12 @@ public class JavaUtils {
     }
 
     static Object invokeStatic(Class<?> clazz, String name, Object[] args) {
-        MethodPlan plan = findMethodPlan(clazz, name, args);
-        if (plan == null) {
+        MatchedMethod matched = findMatchedMethod(clazz, name, args);
+        if (matched == null) {
             throw JsErrorException.typeError("." + name + " is not a function (called on " + jsTypeName(clazz) + ")");
         }
         try {
-            return invoke(null, plan, args);
+            return invoke(null, matched.plan, matched.args);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException re) {
@@ -101,12 +121,12 @@ public class JavaUtils {
     }
 
     static Object invoke(Object object, String name, Object[] args) {
-        MethodPlan plan = findMethodPlan(object.getClass(), name, args);
-        if (plan == null) {
+        MatchedMethod matched = findMatchedMethod(object.getClass(), name, args);
+        if (matched == null) {
             throw JsErrorException.typeError("." + name + " is not a function (called on " + jsTypeName(object.getClass()) + ")");
         }
         try {
-            return invoke(object, plan, args);
+            return invoke(object, matched.plan, matched.args);
         } catch (InvocationTargetException e) {
             // Unwrap so the underlying Java exception (and its message) reaches the caller
             // and can become a JS-catchable JsError at the host-function boundary.
@@ -288,11 +308,11 @@ public class JavaUtils {
         String setterName = "set" + name.substring(0, 1).toUpperCase() + name.substring(1);
         Object[] args = new Object[]{value};
         try {
-            Method method = findMethod(object.getClass(), setterName, args);
-            if (method == null) {
+            MatchedMethod matched = findMatchedMethod(object.getClass(), setterName, args);
+            if (matched == null) {
                 throw new RuntimeException("no such method: " + setterName);
             }
-            method.invoke(object, args);
+            matched.plan.method.invoke(object, matched.args);
         } catch (Exception e) {
             throw JsErrorException.typeError("cannot set ." + name + " (on " + jsTypeName(object.getClass()) + ")");
         }
@@ -363,18 +383,25 @@ public class JavaUtils {
         return method;
     }
 
-    private static Constructor<?> findConstructor(Class<?> clazz, Object[] args) {
+    private static MatchedConstructor findConstructor(Class<?> clazz, Object[] args) {
         if (clazz.isInterface() || java.lang.reflect.Modifier.isAbstract(clazz.getModifiers())
                 || clazz.getConstructors().length == 0) {
             throw JsErrorException.typeError(jsTypeName(clazz) + " is not a constructor");
         }
         try {
-            return clazz.getConstructor(paramTypes(args));
+            return new MatchedConstructor(clazz.getConstructor(paramTypes(args)), args);
         } catch (Exception e) {
-            for (Constructor<?> constructor : clazz.getConstructors()) {
-                Class<?>[] argTypes = constructor.getParameterTypes();
-                if (match(argTypes, args)) {
-                    return constructor;
+            Constructor<?>[] constructors = clazz.getConstructors();
+            for (Constructor<?> constructor : constructors) {
+                Object[] converted = match(constructor.getParameterTypes(), args, false);
+                if (converted != null) {
+                    return new MatchedConstructor(constructor, converted);
+                }
+            }
+            for (Constructor<?> constructor : constructors) {
+                Object[] converted = match(constructor.getParameterTypes(), args, true);
+                if (converted != null) {
+                    return new MatchedConstructor(constructor, converted);
                 }
             }
         }
@@ -520,12 +547,12 @@ public class JavaUtils {
         }
 
         private Object invokeTarget(Object target, Object[] args) {
-            MethodPlan plan = selectMethod(methods, args);
-            if (plan == null) {
+            MatchedMethod matched = selectMatchedMethod(methods, args);
+            if (matched == null) {
                 throw JsErrorException.typeError("." + name + " is not a function (called on " + jsTypeName(type) + ")");
             }
             try {
-                return convertIfArray(JavaUtils.invoke(target, plan, args));
+                return convertIfArray(JavaUtils.invoke(target, matched.plan, matched.args));
             } catch (InvocationTargetException e) {
                 Throwable cause = e.getCause();
                 if (cause instanceof RuntimeException re) throw re;
@@ -585,10 +612,13 @@ public class JavaUtils {
     static MethodHandle linkNative(Object callable, Object[] args) {
         if (!(callable instanceof NativeMethod nativeMethod) || !nativeMethod.unbound) return null;
         for (Object arg : args) if (CompiledJavaCall.tag(arg) < 0) return null;
-        MethodPlan plan = selectMethod(nativeMethod.methods, args);
-        if (plan == null || plan.varArgs || plan.parameterTypes.length != args.length) return null;
+        MatchedMethod matched = selectMatchedMethod(nativeMethod.methods, args);
+        if (matched == null) return null;
+        MethodPlan plan = matched.plan;
+        if (plan.varArgs || plan.parameterTypes.length != args.length) return null;
         for (int i = 0; i < args.length; i++) {
             if (plan.parameterTypes[i].isArray() || (args[i] == null && plan.parameterTypes[i].isPrimitive())) return null;
+            if (plan.parameterTypes[i].isPrimitive() && !exactPrimitiveWrapper(plan.parameterTypes[i], args[i])) return null;
         }
         try {
             var lookup = MethodHandles.lookup();
@@ -626,28 +656,31 @@ public class JavaUtils {
         return convertIfArray(value);
     }
 
-    private static MethodPlan findMethodPlan(Class<?> clazz, String name, Object[] args) {
-        return selectMethod(METHODS.get(clazz).get(name), args);
+    private static MatchedMethod findMatchedMethod(Class<?> clazz, String name, Object[] args) {
+        return selectMatchedMethod(METHODS.get(clazz).get(name), args);
     }
 
-    private static MethodPlan selectMethod(MethodPlan[] methods, Object[] args) {
+    private static MatchedMethod selectMatchedMethod(MethodPlan[] methods, Object[] args) {
         if (methods == null) return null;
         // Exact reference-type overloads must precede primitive widening and varargs,
         // just as the former Class.getMethod(name, argumentTypes) lookup did.
         for (MethodPlan method : methods) {
-            if (method.exact(args)) return method;
+            if (method.exact(args)) return new MatchedMethod(method, args);
         }
         for (MethodPlan method : methods) {
-            // Conversion is deliberately repeated: List contents and varargs values
-            // may differ on calls with the same Java argument classes.
-            if (match(method.parameterTypes, args)) return method;
+            Object[] converted = match(method.parameterTypes, args, false);
+            if (converted != null) return new MatchedMethod(method, converted);
+        }
+        for (MethodPlan method : methods) {
+            Object[] converted = match(method.parameterTypes, args, true);
+            if (converted != null) return new MatchedMethod(method, converted);
         }
         return null;
     }
 
     private static Method findMethod(Class<?> clazz, String name, Object[] args) {
-        MethodPlan plan = findMethodPlan(clazz, name, args);
-        return plan == null ? null : plan.method;
+        MatchedMethod matched = findMatchedMethod(clazz, name, args);
+        return matched == null ? null : matched.plan.method;
     }
 
     private static boolean isModuleRestricted(Class<?> clazz) {
@@ -700,66 +733,126 @@ public class JavaUtils {
         return null;
     }
 
-    private static boolean matchSingle(Class<?> type, Object arg) {
+    private static boolean exactPrimitiveWrapper(Class<?> type, Object arg) {
+        if (type == int.class) return arg instanceof Integer;
+        if (type == long.class) return arg instanceof Long;
+        if (type == double.class) return arg instanceof Double;
+        if (type == float.class) return arg instanceof Float;
+        if (type == short.class) return arg instanceof Short;
+        if (type == byte.class) return arg instanceof Byte;
+        if (type == boolean.class) return arg instanceof Boolean;
+        if (type == char.class) return arg instanceof Character;
+        return false;
+    }
+
+    private static boolean isJsNumeric(Object arg) {
+        return arg instanceof Byte || arg instanceof Short || arg instanceof Integer
+                || arg instanceof Long || arg instanceof Float || arg instanceof Double;
+    }
+
+    private static boolean matchSingle(Class<?> type, Object arg, boolean allowNarrowing) {
         if (arg == null) {
             return true;
         }
-        if (type.equals(int.class)) return arg instanceof Integer;
-        if (type.equals(double.class)) return arg instanceof Number;
-        if (type.equals(long.class)) return arg instanceof Integer || arg instanceof Long;
-        if (type.equals(boolean.class)) return arg instanceof Boolean;
-        if (type.equals(byte.class)) return arg instanceof Byte;
-        if (type.equals(char.class)) return arg instanceof Character;
-        if (type.equals(float.class)) return arg instanceof Number;
-        if (type.equals(short.class)) return arg instanceof Short;
+        if (type.isPrimitive()) {
+            if (type == boolean.class) return arg instanceof Boolean;
+            if (type == char.class) return arg instanceof Character;
+            if (allowNarrowing) {
+                return isJsNumeric(arg);
+            }
+            if (type == byte.class) return arg instanceof Byte;
+            if (type == short.class) return arg instanceof Short || arg instanceof Byte;
+            if (type == int.class) return arg instanceof Integer || arg instanceof Short || arg instanceof Byte;
+            if (type == long.class) return arg instanceof Long || arg instanceof Integer || arg instanceof Short || arg instanceof Byte;
+            if (type == float.class) return arg instanceof Float;
+            if (type == double.class) return arg instanceof Number;
+            return false;
+        }
         return type.isAssignableFrom(arg.getClass());
     }
 
-    private static boolean match(Class<?>[] types, Object[] args) {
+    private static Object convertNumeric(Class<?> type, Object arg) {
+        if (!type.isPrimitive() || !(arg instanceof Number n)) {
+            return arg;
+        }
+        if (type == byte.class) return arg instanceof Byte ? arg : n.byteValue();
+        if (type == short.class) return arg instanceof Short ? arg : n.shortValue();
+        if (type == int.class) return arg instanceof Integer ? arg : n.intValue();
+        if (type == long.class) return arg instanceof Long ? arg : n.longValue();
+        if (type == float.class) return arg instanceof Float ? arg : n.floatValue();
+        if (type == double.class) return arg instanceof Double ? arg : n.doubleValue();
+        return arg;
+    }
+
+    private static Object[] ensureCopy(Object[] original, Object[] copy) {
+        return copy != null ? copy : original.clone();
+    }
+
+    private static Object[] match(Class<?>[] types, Object[] args, boolean allowNarrowing) {
         boolean lastIsArray = types.length > 0 && types[types.length - 1].isArray();
+        Object[] converted = null;
         for (int i = 0; i < types.length; i++) {
             if (i >= args.length) {
                 // allow zero varargs elements
-                return lastIsArray && i == types.length - 1;
+                return (lastIsArray && i == types.length - 1) ? (converted != null ? converted : args) : null;
             }
             Object arg = args[i];
             Class<?> argType = types[i];
             if (argType.isArray()) {
                 if (arg instanceof List<?> list) {
-                    // convert list to array of correct type
+                    // Convert list into a fresh array without mutating caller's args.
                     Class<?> arrayType = argType.getComponentType();
                     int count = list.size();
                     Object result = Array.newInstance(arrayType, count);
                     for (int j = 0; j < count; j++) {
-                        Array.set(result, j, list.get(j));
+                        Object elem = list.get(j);
+                        if (!matchSingle(arrayType, elem, allowNarrowing)) {
+                            return null;
+                        }
+                        Array.set(result, j, convertNumeric(arrayType, elem));
                     }
-                    args[i] = result;
+                    converted = ensureCopy(args, converted);
+                    converted[i] = result;
                 } else if (arg != null) {
                     if (argType.isAssignableFrom(arg.getClass())) {
                         // already the correct array type
-                    } else if (i == types.length - 1 && matchSingle(argType.getComponentType(), arg)) {
-                        // varargs: individual element matching component type
+                    } else if (i == types.length - 1 && matchSingle(argType.getComponentType(), arg, allowNarrowing)) {
+                        Class<?> componentType = argType.getComponentType();
+                        Object value = convertNumeric(componentType, arg);
+                        if (value != arg) {
+                            converted = ensureCopy(args, converted);
+                            converted[i] = value;
+                        }
                     } else {
-                        return false;
+                        return null;
                     }
                 }
                 if (i == (types.length - 1)) { // var args
-                    // validate any extra args match the component type
                     Class<?> componentType = argType.getComponentType();
                     for (int k = i + 1; k < args.length; k++) {
-                        if (!matchSingle(componentType, args[k])) {
-                            return false;
+                        if (!matchSingle(componentType, args[k], allowNarrowing)) {
+                            return null;
+                        }
+                        Object value = convertNumeric(componentType, args[k]);
+                        if (value != args[k]) {
+                            converted = ensureCopy(args, converted);
+                            converted[k] = value;
                         }
                     }
-                    return true;
+                    return converted != null ? converted : args;
                 }
                 continue;
             }
-            if (!matchSingle(argType, arg)) {
-                return false;
+            if (!matchSingle(argType, arg, allowNarrowing)) {
+                return null;
+            }
+            Object value = convertNumeric(argType, arg);
+            if (value != arg) {
+                converted = ensureCopy(args, converted);
+                converted[i] = value;
             }
         }
-        return types.length == args.length;
+        return types.length == args.length ? (converted != null ? converted : args) : null;
     }
 
     /**
@@ -779,41 +872,82 @@ public class JavaUtils {
      * bind boundary before they reach box, rather than expanding this
      * stub.
      */
-    @SuppressWarnings("unchecked")
+    private static final int MAX_TO_MAP_DEPTH = 128;
+
+    private static ExternalBridge currentBridge() {
+        Engine engine = Engine.current();
+        return engine == null ? null : engine.root().bridge;
+    }
+
+    private static boolean allowByBridge(Object value, ExternalBridge bridge) {
+        if (value == null || value instanceof String || value instanceof Number
+                || value instanceof Boolean || value instanceof Character) {
+            return true;
+        }
+        if (bridge == null || DEFAULT_BRIDGE.get(bridge.getClass())) {
+            return true;
+        }
+        try {
+            return bridge.forInstance(value) != null;
+        } catch (SecurityException e) {
+            return false;
+        }
+    }
+
     static Object toMap(Object object) {
+        return toMap(object, currentBridge(), new IdentityHashMap<>(), 0);
+    }
+
+    static Object toMap(Object object, ExternalBridge bridge) {
+        return toMap(object, bridge, new IdentityHashMap<>(), 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object toMap(Object object, ExternalBridge bridge, IdentityHashMap<Object, Boolean> visited, int depth) {
+        Engine.checkCurrentTimeout();
         if (object == null) {
             return null;
-        }
-        if (object instanceof Map) {
-            Map<String, Object> map = (Map<String, Object>) object;
-            Map<String, Object> result = new LinkedHashMap<>();
-            map.forEach((k, v) -> result.put(k, toMap(v)));
-            return result;
-        }
-        if (object instanceof List) {
-            List<Object> list = (List<Object>) object;
-            List<Object> result = new ArrayList<>(list.size());
-            for (Object v : list) {
-                result.add(toMap(v));
-            }
-            return result;
-        }
-        if (object.getClass().isArray()) {
-            int n = Array.getLength(object);
-            List<Object> result = new ArrayList<>(n);
-            for (int i = 0; i < n; i++) {
-                result.add(toMap(Array.get(object, i)));
-            }
-            return result;
         }
         if (object instanceof String || object instanceof Number || object instanceof Boolean
                 || object instanceof Character) {
             return object;
         }
-        return beanToMap(object);
+        if (depth > MAX_TO_MAP_DEPTH || visited.containsKey(object) || !allowByBridge(object, bridge)) {
+            return null;
+        }
+        visited.put(object, Boolean.TRUE);
+        try {
+            if (object instanceof Map) {
+                Map<Object, Object> map = (Map<Object, Object>) object;
+                Map<Object, Object> result = new LinkedHashMap<>();
+                for (Map.Entry<Object, Object> entry : map.entrySet()) {
+                    result.put(entry.getKey(), toMap(entry.getValue(), bridge, visited, depth + 1));
+                }
+                return result;
+            }
+            if (object instanceof List) {
+                List<Object> list = (List<Object>) object;
+                List<Object> result = new ArrayList<>(list.size());
+                for (Object v : list) {
+                    result.add(toMap(v, bridge, visited, depth + 1));
+                }
+                return result;
+            }
+            if (object.getClass().isArray()) {
+                int n = Array.getLength(object);
+                List<Object> result = new ArrayList<>(n);
+                for (int i = 0; i < n; i++) {
+                    result.add(toMap(Array.get(object, i), bridge, visited, depth + 1));
+                }
+                return result;
+            }
+            return beanToMap(object, bridge, visited, depth + 1);
+        } finally {
+            visited.remove(object);
+        }
     }
 
-    private static Map<String, Object> beanToMap(Object object) {
+    private static Map<String, Object> beanToMap(Object object, ExternalBridge bridge, IdentityHashMap<Object, Boolean> visited, int depth) {
         Map<String, Object> result = new LinkedHashMap<>();
         Class<?> clazz = object.getClass();
         // public getters (getXxx / isXxx — exclude getClass)
@@ -833,8 +967,14 @@ public class JavaUtils {
             }
             try {
                 Object value = m.invoke(object);
-                result.put(prop, value == object ? null : toMap(value));
+                if (!allowByBridge(value, bridge)) {
+                    continue;
+                }
+                result.put(prop, visited.containsKey(value) ? null : toMap(value, bridge, visited, depth));
             } catch (Exception e) {
+                if (e instanceof EngineInterruptedException eie) {
+                    throw eie;
+                }
                 // skip getters that fail — keep the walk best-effort
             }
         }
@@ -845,8 +985,14 @@ public class JavaUtils {
             if (result.containsKey(name)) continue;
             try {
                 Object value = f.get(object);
-                result.put(name, value == object ? null : toMap(value));
+                if (!allowByBridge(value, bridge)) {
+                    continue;
+                }
+                result.put(name, visited.containsKey(value) ? null : toMap(value, bridge, visited, depth));
             } catch (Exception e) {
+                if (e instanceof EngineInterruptedException eie) {
+                    throw eie;
+                }
                 // skip
             }
         }

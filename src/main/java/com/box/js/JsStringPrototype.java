@@ -44,6 +44,8 @@ import java.util.regex.Pattern;
  */
 class JsStringPrototype extends Prototype {
 
+    static final int MAX_STRING_LENGTH = 16 * 1024 * 1024;
+
     static final JsStringPrototype INSTANCE = new JsStringPrototype();
 
     private JsStringPrototype() {
@@ -202,7 +204,7 @@ class JsStringPrototype extends Prototype {
      */
     private static Object regexSplit(String s, JsRegex regex, long limit) {
         List<Object> result = new ArrayList<>();
-        Matcher matcher = regex.javaPattern.matcher(s);
+        Matcher matcher = regex.javaPattern.matcher(JsRegex.guarded(s));
         matcher.useTransparentBounds(true);
         matcher.useAnchoringBounds(false);
         int size = s.length();
@@ -308,55 +310,79 @@ class JsStringPrototype extends Prototype {
         return s.lastIndexOf(search);
     }
 
+    private static int padTargetLength(String s, Object[] args) {
+        if (args.length == 0 || args[0] == null || args[0] == Terms.UNDEFINED) {
+            return s.length();
+        }
+        double d = Terms.objectToNumber(args[0]).doubleValue();
+        if (Double.isNaN(d) || Double.isInfinite(d) || d > MAX_STRING_LENGTH) {
+            throw JsErrorException.rangeError("Invalid string length");
+        }
+        if (d <= s.length()) {
+            return s.length();
+        }
+        return (int) d;
+    }
+
+    private static void appendPadding(StringBuilder sb, String padString, int padLength) {
+        int chunkLen = padString.length();
+        int remaining = padLength;
+        while (remaining >= chunkLen) {
+            Engine.checkCurrentTimeout();
+            sb.append(padString);
+            remaining -= chunkLen;
+        }
+        if (remaining > 0) {
+            sb.append(padString, 0, remaining);
+        }
+    }
+
     private Object padEnd(Context context, Object[] args) {
         String s = thisString(context, "padEnd");
-        int targetLength = argInt(args, 0, 0);
+        int targetLength = padTargetLength(s, args);
+        if (s.length() >= targetLength) {
+            return s;
+        }
         String padString = (args.length > 1 && args[1] != Terms.UNDEFINED) ? argString(args, 1, context) : " ";
         if (padString.isEmpty()) {
             return s;
         }
-        if (s.length() >= targetLength) {
-            return s;
-        }
         int padLength = targetLength - s.length();
-        StringBuilder sb = new StringBuilder(s);
-        for (int i = 0; i < padLength; i++) {
-            sb.append(padString.charAt(i % padString.length()));
-        }
+        StringBuilder sb = new StringBuilder(targetLength);
+        sb.append(s);
+        appendPadding(sb, padString, padLength);
         return sb.toString();
     }
 
     private Object padStart(Context context, Object[] args) {
         String s = thisString(context, "padStart");
-        int targetLength = argInt(args, 0, 0);
+        int targetLength = padTargetLength(s, args);
+        if (s.length() >= targetLength) {
+            return s;
+        }
         String padString = (args.length > 1 && args[1] != Terms.UNDEFINED) ? argString(args, 1, context) : " ";
         if (padString.isEmpty()) {
             return s;
         }
-        if (s.length() >= targetLength) {
-            return s;
-        }
         int padLength = targetLength - s.length();
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < padLength; i++) {
-            sb.append(padString.charAt(i % padString.length()));
-        }
+        StringBuilder sb = new StringBuilder(targetLength);
+        appendPadding(sb, padString, padLength);
         sb.append(s);
         return sb.toString();
     }
 
     private Object repeat(Context context, Object[] args) {
         String s = thisString(context, "repeat");
-        // Spec: ToIntegerOrInfinity, then RangeError if < 0 or +Infinity.
-        // We only carry double precision through argInt; check the original
-        // numeric for the -0 / +Infinity edge before clamping.
         if (args.length == 0 || args[0] == null || args[0] == Terms.UNDEFINED) return "";
         double d = Terms.objectToNumber(args[0]).doubleValue();
-        if (Double.isNaN(d)) return "";
-        if (d < 0 || Double.isInfinite(d)) {
+        if (Double.isNaN(d) || Double.isInfinite(d) || d < 0 || d > Integer.MAX_VALUE) {
             throw JsErrorException.rangeError("Invalid count value");
         }
         int count = (int) d;
+        if (count == 0 || s.isEmpty()) return "";
+        if ((long) s.length() * count > MAX_STRING_LENGTH) {
+            throw JsErrorException.rangeError("Invalid count value");
+        }
         return s.repeat(count);
     }
 
@@ -539,7 +565,7 @@ class JsStringPrototype extends Prototype {
             // @@replace: global matching starts from 0 and leaves lastIndex at 0
             regex.resetLastIndex();
         }
-        java.util.regex.Matcher m = regex.javaPattern.matcher(s);
+        java.util.regex.Matcher m = regex.javaPattern.matcher(JsRegex.guarded(s));
         StringBuilder sb = new StringBuilder();
         int last = 0;
         CoreContext cc = context instanceof CoreContext c ? c : null;
@@ -591,7 +617,7 @@ class JsStringPrototype extends Prototype {
         } else {
             regex = new JsRegex(argString(args, 0, context), "g");
         }
-        java.util.regex.Matcher matcher = regex.javaPattern.matcher(s);
+        java.util.regex.Matcher matcher = regex.javaPattern.matcher(JsRegex.guarded(s));
         JsIterator iter = new JsIterator() {
             boolean fetched;
             boolean done;

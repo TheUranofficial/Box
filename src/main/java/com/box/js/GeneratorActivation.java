@@ -23,6 +23,7 @@
  */
 package com.box.js;
 
+import java.lang.ref.Cleaner;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -51,6 +52,26 @@ import java.util.concurrent.locks.LockSupport;
 final class GeneratorActivation implements Runnable {
 
     private static final AtomicLong IDS = new AtomicLong();
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    private static final class CleanupAction implements Runnable {
+        private final GeneratorActivation activation;
+
+        CleanupAction(GeneratorActivation activation) {
+            this.activation = activation;
+        }
+
+        @Override
+        public void run() {
+            activation.abandon();
+        }
+    }
+
+    static Cleaner.Cleanable registerCleaner(Object owner, GeneratorActivation activation) {
+        Cleaner.Cleanable cleanable = CLEANER.register(owner, new CleanupAction(activation));
+        activation.cleanable.set(cleanable);
+        return cleanable;
+    }
 
     /** JVM-wide, monotonic, never reset — same shape as
      *  {@link AsyncActivation#anyAsync}: while false, the interpreter's
@@ -92,7 +113,9 @@ final class GeneratorActivation implements Runnable {
     private final Object[] args;
 
     final AtomicReference<State> state = new AtomicReference<>(State.NOT_STARTED);
+    private final AtomicReference<Cleaner.Cleanable> cleanable = new AtomicReference<>();
     private final CountDownLatch finished = new CountDownLatch(1);
+    private volatile boolean abandoned;
 
     // Per-step handoff state. All plain fields are written by the driver under
     // jsLock before the gen is unparked, and read by the gen after it
@@ -136,6 +159,11 @@ final class GeneratorActivation implements Runnable {
      *  runs no body code — just retire it. */
     void retire() {
         state.set(State.DONE);
+        engine.untrackGenerator(this);
+        Cleaner.Cleanable c = cleanable.getAndSet(null);
+        if (c != null) {
+            c.clean();
+        }
     }
 
     /**
@@ -178,11 +206,13 @@ final class GeneratorActivation implements Runnable {
             try {
                 vthread = ActivationThreads.unstarted("js-gen-" + IDS.incrementAndGet(), this);
                 thread = vthread;
+                engine.trackGenerator(this);
                 vthread.start();
             } catch (Throwable e) {
                 // start failure: the driver still holds jsLock, nothing is
                 // stranded — deregister, retire, rethrow
                 deregister();
+                engine.untrackGenerator(this);
                 state.set(State.DONE);
                 finished.countDown();
                 throw e;
@@ -227,7 +257,7 @@ final class GeneratorActivation implements Runnable {
         int holds = engine.releaseJsLock();
         try {
             while (!resumeReady) {
-                if (Thread.interrupted()) {
+                if (abandoned || engine.isClosed() || Thread.interrupted()) {
                     Thread.currentThread().interrupt();
                     throw new EngineInterruptedException();
                 }
@@ -237,6 +267,9 @@ final class GeneratorActivation implements Runnable {
             resumeReady = false;
         }
         engine.reacquireJsLock(holds);
+        if (abandoned || engine.isClosed()) {
+            throw new EngineInterruptedException();
+        }
         // gate check: the driver registered this step with its scope before
         // unparking us; if that scope died in between, do not run JS
         AsyncScope scope = stepScope;
@@ -291,9 +324,14 @@ final class GeneratorActivation implements Runnable {
             CURRENT.remove();
             state.set(State.DONE);
             deregister();
+            engine.untrackGenerator(this);
             // last-resort publication so a driver can never park forever
             publish(OutcomeKind.HOST_CANCELLED, null);
             finished.countDown();
+            Cleaner.Cleanable c = cleanable.getAndSet(null);
+            if (c != null) {
+                c.clean();
+            }
             if (engine.jsLock.isHeldByCurrentThread()) {
                 engine.releaseJsLock();
             }
@@ -345,6 +383,18 @@ final class GeneratorActivation implements Runnable {
             if (engine.jsLock.isHeldByCurrentThread()) {
                 engine.releaseJsLock();
             }
+        }
+    }
+
+    /** Abandon this generator permanently (from Cleaner, Engine.close, or cancelled scope teardown). */
+    void abandon() {
+        abandoned = true;
+        state.set(State.DONE);
+        deregister();
+        engine.untrackGenerator(this);
+        cancel();
+        if (thread == null) {
+            finished.countDown();
         }
     }
 

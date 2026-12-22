@@ -258,7 +258,7 @@ class PropertyAccess {
             // Recurse via getCallable on the inner property-access expression; for
             // anything else the parens just pass the value through with no receiver.
             case PAREN_EXPR -> getCallableParenInner(node, context);
-            case FN_CALL_EXPR, FN_TAGGED_TEMPLATE_EXPR, FN_EXPR, FN_ARROW_EXPR -> {
+            case FN_CALL_EXPR, FN_TAGGED_TEMPLATE_EXPR, FN_EXPR, FN_ARROW_EXPR, NEW_EXPR -> {
                 Object c = Interpreter.eval(node, context);
                 context.callReceiver = null;
                 yield c;
@@ -481,10 +481,12 @@ class PropertyAccess {
     private static Object incDecRefByName(Node node, CoreContext context, boolean isIncrement, boolean returnNew) {
         String name = node.getText();
         Object oldValue = context.get(name);
-        Object step = Terms.incDecStep(oldValue);
-        Object newValue = isIncrement ? Terms.add(oldValue, step, context) : Terms.min(oldValue, step, context);
+        Object numeric = returnNew ? oldValue : Terms.toNumeric(oldValue, context);
+        if (!returnNew && context.isError()) return Terms.UNDEFINED;
+        Object step = Terms.incDecStep(numeric);
+        Object newValue = isIncrement ? Terms.add(numeric, step, context) : Terms.min(numeric, step, context);
         context.update(name, newValue);
-        return returnNew ? newValue : oldValue;
+        return returnNew ? newValue : numeric;
     }
 
     private static boolean shouldLogicalAssign(TokenType operator, Object lhsValue) {
@@ -539,9 +541,11 @@ class PropertyAccess {
                     if (oldValue == SlotTable.TDZ) {
                         throw SlotTable.tdzError(node.getText());
                     }
-                    Object newValue = Terms.incDec(oldValue, isIncrement, context);
+                    Object numeric = Terms.toNumeric(oldValue, context);
+                    if (context.isError()) yield Terms.UNDEFINED;
+                    Object newValue = Terms.incDec(numeric, isIncrement, context);
                     context.updateSlot(slot, newValue, null);
-                    yield oldValue;
+                    yield numeric;
                 }
                 yield incDecRefByName(node, context, isIncrement, false);
             }
@@ -714,6 +718,9 @@ class PropertyAccess {
             try {
                 object = Interpreter.eval(node.getFirst(), context);
             } catch (Exception e) {
+                if (e instanceof EngineInterruptedException) {
+                    throw e;
+                }
                 if (context.root.bridge != null) {
                     String base = node.getFirst().getText();
                     String path = base + "." + name;
@@ -730,6 +737,9 @@ class PropertyAccess {
                     object = null;
                 }
                 if (object == null) {
+                    if (e instanceof JsErrorException) {
+                        throw e;
+                    }
                     throw new RuntimeException("expression: " + node.getFirst().getText() + " - " + e.getMessage(), e);
                 }
             }
@@ -1240,8 +1250,10 @@ class PropertyAccess {
             if (object instanceof List && i >= 0) {
                 List<Object> list = (List<Object>) object;
                 Object oldValue = i < list.size() ? list.get(i) : Terms.UNDEFINED;
-                Object step = Terms.incDecStep(oldValue);
-                Object newValue = isIncrement ? Terms.add(oldValue, step, context) : Terms.min(oldValue, step, context);
+                Object numeric = Terms.toNumeric(oldValue, context);
+                if (context.isError()) return Terms.UNDEFINED;
+                Object step = Terms.incDecStep(numeric);
+                Object newValue = isIncrement ? Terms.add(numeric, step, context) : Terms.min(numeric, step, context);
                 if (i < list.size()) {
                     list.set(i, newValue);
                 } else {
@@ -1250,7 +1262,7 @@ class PropertyAccess {
                     setByIndex(object, i, newValue, context, null);
                 }
                 firePropertySet(context, String.valueOf(i), newValue, oldValue, object, null);
-                return oldValue;
+                return numeric;
             }
         }
         return postIncDecByName(object, Terms.toPropertyKey(index), isIncrement, context);
@@ -1258,26 +1270,32 @@ class PropertyAccess {
 
     private static Object superIncDec(AccessSite site, boolean isIncrement, boolean pre, CoreContext context) {
         Object oldValue = siteRead(site, context);
-        Object step = Terms.incDecStep(oldValue);
-        Object newValue = isIncrement ? Terms.add(oldValue, step, context) : Terms.min(oldValue, step, context);
+        Object numeric = pre ? oldValue : Terms.toNumeric(oldValue, context);
+        if (!pre && context.isError()) return Terms.UNDEFINED;
+        Object step = Terms.incDecStep(numeric);
+        Object newValue = isIncrement ? Terms.add(numeric, step, context) : Terms.min(numeric, step, context);
         siteWrite(site, newValue, context, null);
-        return pre ? newValue : oldValue;
+        return pre ? newValue : numeric;
     }
 
     private static Object privateIncDec(AccessSite site, boolean isIncrement, boolean pre, CoreContext context) {
         Object oldValue = PrivateAccess.get(site.target, site.privateName, context);
-        Object step = Terms.incDecStep(oldValue);
-        Object newValue = isIncrement ? Terms.add(oldValue, step, context) : Terms.min(oldValue, step, context);
+        Object numeric = pre ? oldValue : Terms.toNumeric(oldValue, context);
+        if (!pre && context.isError()) return Terms.UNDEFINED;
+        Object step = Terms.incDecStep(numeric);
+        Object newValue = isIncrement ? Terms.add(numeric, step, context) : Terms.min(numeric, step, context);
         PrivateAccess.set(site.target, site.privateName, newValue, context);
-        return pre ? newValue : oldValue;
+        return pre ? newValue : numeric;
     }
 
     private static Object postIncDecByName(Object object, String name, boolean isIncrement, CoreContext context) {
         Object oldValue = getByName(object, name, false, context, false);
-        Object step = Terms.incDecStep(oldValue);
-        Object newValue = isIncrement ? Terms.add(oldValue, step, context) : Terms.min(oldValue, step, context);
+        Object numeric = Terms.toNumeric(oldValue, context);
+        if (context.isError()) return Terms.UNDEFINED;
+        Object step = Terms.incDecStep(numeric);
+        Object newValue = isIncrement ? Terms.add(numeric, step, context) : Terms.min(numeric, step, context);
         setByName(object, name, newValue, context, null);
-        return oldValue;
+        return numeric;
     }
 
     private static Object preIncDecByIndex(Object object, Object index, boolean isIncrement, CoreContext context) {

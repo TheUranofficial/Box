@@ -114,7 +114,13 @@ class JsReflect extends JsObject {
             Interpreter.marshalExternalArgs(cArgs);
         }
         if (context instanceof CoreContext cc) {
+            Object prevThis = cc.thisObject;
             cc.thisObject = thisArg;
+            try {
+                return target.call(context, cArgs);
+            } finally {
+                cc.thisObject = prevThis;
+            }
         }
         return target.call(context, cArgs);
     }
